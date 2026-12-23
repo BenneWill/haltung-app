@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="theme-color" content="#14181f">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Haltung</title>
+<style>
+  :root {
+    --bg: #14181f;
+    --card: #1e242e;
+    --line: #2c3440;
+    --text: #e8ecf1;
+    --muted: #8a94a3;
+    --accent: #4fb3a9;
+    --warn: #e0a84f;
+    --bad: #e06b5f;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    padding: 20px 18px 28px;
+    gap: 16px;
+  }
+  header { display: flex; justify-content: space-between; align-items: center; }
+  h1 { font-size: 22px; margin: 0; letter-spacing: 0.3px; }
+  .conn {
+    font-size: 13px; color: var(--muted);
+    display: flex; align-items: center; gap: 8px;
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #555; }
+  .dot.on { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 18px;
+  }
+  .big {
+    font-size: 64px; font-weight: 700; line-height: 1;
+    font-variant-numeric: tabular-nums;
+  }
+  .big small { font-size: 24px; color: var(--muted); font-weight: 500; }
+  .label { color: var(--muted); font-size: 13px; margin-bottom: 8px; }
+  .bar { height: 12px; background: var(--line); border-radius: 6px; overflow: hidden; margin-top: 8px; }
+  .bar > div { height: 100%; width: 0%; background: var(--accent); transition: width 0.4s, background 0.4s; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+  .badge {
+    font-size: 13px; padding: 6px 12px; border-radius: 999px;
+    border: 1px solid var(--line); color: var(--muted);
+  }
+  .badge.good { color: var(--accent); border-color: var(--accent); }
+  .badge.warn { color: var(--warn); border-color: var(--warn); }
+
+  .buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: auto; }
+  button {
+    font: inherit; font-size: 17px; font-weight: 600;
+    border: none; border-radius: 14px; padding: 20px 12px;
+    background: var(--card); color: var(--text);
+    border: 1px solid var(--line);
+  }
+  button:active { transform: scale(0.98); }
+  button:disabled { opacity: 0.35; }
+  .primary { background: var(--accent); color: #0d1a18; border-color: var(--accent); grid-column: 1 / -1; }
+  .danger { color: var(--bad); border-color: #5a2f2b; }
+  .wide { grid-column: 1 / -1; }
+  .msg { font-size: 13px; color: var(--muted); text-align: center; min-height: 18px; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Haltung</h1>
+  <div class="conn"><span class="dot" id="dot"></span><span id="connText">Nicht verbunden</span></div>
+</header>
+
+<div class="card">
+  <div class="label">Abweichung von der Ausgangshaltung</div>
+  <div class="big"><span id="dev">–</span><small>°</small></div>
+  <div class="label" style="margin-top:18px">Vibrationsstärke: <span id="strText">–</span></div>
+  <div class="bar"><div id="strBar"></div></div>
+  <div class="row">
+    <span class="badge" id="calBadge">nicht kalibriert</span>
+    <span class="badge" id="pauseBadge">–</span>
+  </div>
+</div>
+
+<div class="msg" id="msg"></div>
+
+<div class="buttons">
+  <button class="primary" id="btnConnect">Verbinden</button>
+  <button id="btnCal" disabled>Kalibrieren</button>
+  <button id="btnPause" disabled>Pause</button>
+  <button class="danger wide" id="btnOff" disabled>Ausschalten</button>
+</div>
+
+<script>
+// Muss exakt zu den UUIDs im Arduino-Sketch passen
+const SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+const CMD_UUID     = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+const STATUS_UUID  = "beb5483e-36e1-4688-b7f5-ea07361b26a9";
+
+let device = null, cmdChar = null;
+let offArmed = false, offTimer = null;
+
+const $ = id => document.getElementById(id);
+const msg = t => { $("msg").textContent = t; };
+
+function setConnected(on) {
+  $("dot").classList.toggle("on", on);
+  $("connText").textContent = on ? "Verbunden" : "Nicht verbunden";
+  $("btnConnect").textContent = on ? "Trennen" : "Verbinden";
+  ["btnCal", "btnPause", "btnOff"].forEach(id => $(id).disabled = !on);
+  if (!on) {
+    $("dev").textContent = "–";
+    $("strText").textContent = "–";
+    $("strBar").style.width = "0%";
+  }
+}
+
+// Status-Text vom XIAO zerlegen, z. B. "Abw 12.3 | Staerke 35 % | kalibriert | aktiv"
+function showStatus(text) {
+  const abw = text.match(/Abw\s+([\d.]+)/);
+  const str = text.match(/Staerke\s+(\d+)/);
+  const calibrated = text.includes("| kalibriert");
+  const paused = text.includes("Pause");
+
+  if (abw) $("dev").textContent = parseFloat(abw[1]).toFixed(1);
+  if (str) {
+    const p = parseInt(str[1]);
+    $("strText").textContent = p + " %";
+    $("strBar").style.width = p + "%";
+    $("strBar").style.background = p >= 60 ? "var(--bad)" : p > 0 ? "var(--warn)" : "var(--accent)";
+  }
+  $("calBadge").textContent = calibrated ? "kalibriert" : "nicht kalibriert";
+  $("calBadge").className = "badge " + (calibrated ? "good" : "warn");
+  $("pauseBadge").textContent = paused ? "Pause" : "aktiv";
+  $("pauseBadge").className = "badge " + (paused ? "warn" : "good");
+  $("btnPause").textContent = paused ? "Weiter" : "Pause";
+}
+
+async function connect() {
+  if (!navigator.bluetooth) {
+    msg("Dieser Browser kann kein Bluetooth. Bitte in Chrome auf Android öffnen.");
+    return;
+  }
+  try {
+    msg("Suche Gerät…");
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE_UUID] }] });
+    device.addEventListener("gattserverdisconnected", onDisconnected);
+
+    msg("Verbinde…");
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    cmdChar = await service.getCharacteristic(CMD_UUID);
+    const statusChar = await service.getCharacteristic(STATUS_UUID);
+
+    await statusChar.startNotifications();
+    statusChar.addEventListener("characteristicvaluechanged", e => {
+      showStatus(new TextDecoder().decode(e.target.value));
+    });
+
+    setConnected(true);
+    msg("");
+  } catch (err) {
+    msg("Verbindung fehlgeschlagen: " + err.message);
+    setConnected(false);
+  }
+}
+
+function onDisconnected() {
+  setConnected(false);
+  cmdChar = null;
+  msg("Verbindung getrennt.");
+}
+
+async function send(letter) {
+  if (!cmdChar) return;
+  try {
+    const data = new TextEncoder().encode(letter);
+    if (cmdChar.writeValueWithResponse) await cmdChar.writeValueWithResponse(data);
+    else await cmdChar.writeValue(data);
+  } catch (err) {
+    msg("Senden fehlgeschlagen: " + err.message);
+  }
+}
+
+$("btnConnect").onclick = () => {
+  if (device && device.gatt.connected) device.gatt.disconnect();
+  else connect();
+};
+
+$("btnCal").onclick = () => {
+  send("K");
+  msg("Kalibrierung startet in 3 s – bitte ruhig in guter Haltung bleiben.");
+  setTimeout(() => msg(""), 8000);
+};
+
+$("btnPause").onclick = () => send("P");
+
+// Ausschalten braucht zwei Tipps, damit es nicht versehentlich passiert
+$("btnOff").onclick = () => {
+  if (!offArmed) {
+    offArmed = true;
+    $("btnOff").textContent = "Nochmal tippen zum Ausschalten";
+    offTimer = setTimeout(() => {
+      offArmed = false;
+      $("btnOff").textContent = "Ausschalten";
+    }, 3000);
+    return;
+  }
+  clearTimeout(offTimer);
+  offArmed = false;
+  $("btnOff").textContent = "Ausschalten";
+  send("A");
+  msg("Gerät schaltet aus. Einschalten mit 2 s Knopfdruck.");
+};
+</script>
+</body>
+</html>
